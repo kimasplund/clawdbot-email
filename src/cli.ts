@@ -1,6 +1,20 @@
 #!/usr/bin/env node
 /**
  * CLI entry point for @clawdbot/email
+ * 
+ * Optimized for agent (non-human) usage:
+ * - JSON output by default
+ * - No interactive prompts
+ * - Structured error responses
+ * - Machine-readable exit codes
+ *
+ * Exit codes:
+ *   0 - Success
+ *   1 - General error
+ *   2 - Not found
+ *   3 - Invalid input
+ *   4 - Authentication error
+ *   5 - Connection error
  *
  * Usage:
  *   email inbox [--limit 20]
@@ -11,10 +25,15 @@
  *   email download <uid> [index] [--output path]
  *   email archive <uid>
  *   email delete <uid>
+ *   email delete-many <uid1,uid2,uid3>
  *   email move <uid> <folder>
+ *   email move-many <uid1,uid2,uid3> <folder>
  *   email star <uid>
  *   email mark-read <uid>
- *   email send --to <recipients> --subject <subject> --body <body> [--cc <cc>] [--bcc <bcc>]
+ *   email mark-read-many <uid1,uid2,uid3>
+ *   email send --to <recipients> --subject <subject> [--body <body>] [--stdin]
+ *   email reply <uid> --body <body>
+ *   email forward <uid> --to <recipient> [--body <note>]
  *   email accounts
  *   email settings [--autonomy L0|L1|L2|L3]
  */
@@ -25,6 +44,55 @@ import { EmailSkill } from './index.js';
 import { AccountStorage } from './storage/accounts.js';
 import { CredentialStorage } from './storage/credentials.js';
 import type { AccountConfig, AutonomyLevel, Draft, Address } from './types/index.js';
+
+// Exit codes
+const EXIT_SUCCESS = 0;
+const EXIT_ERROR = 1;
+const EXIT_NOT_FOUND = 2;
+const EXIT_INVALID_INPUT = 3;
+const EXIT_AUTH_ERROR = 4;
+const EXIT_CONNECTION_ERROR = 5;
+
+// Error codes for structured responses
+type ErrorCode =
+  | 'GENERAL_ERROR'
+  | 'NOT_FOUND'
+  | 'INVALID_INPUT'
+  | 'AUTH_ERROR'
+  | 'CONNECTION_ERROR'
+  | 'NO_ACCOUNTS'
+  | 'NO_CREDENTIALS'
+  | 'MISSING_ARGUMENT'
+  | 'INVALID_UID'
+  | 'SEND_FAILED'
+  | 'UNKNOWN_COMMAND';
+
+interface SuccessResponse<T = unknown> {
+  success: true;
+  data: T;
+}
+
+interface ErrorResponse {
+  success: false;
+  error: string;
+  code: ErrorCode;
+}
+
+type Response<T = unknown> = SuccessResponse<T> | ErrorResponse;
+
+// Output JSON response and exit
+function output<T>(response: Response<T>, exitCode: number = EXIT_SUCCESS): never {
+  console.log(JSON.stringify(response));
+  process.exit(exitCode);
+}
+
+function success<T>(data: T): never {
+  output({ success: true, data }, EXIT_SUCCESS);
+}
+
+function error(message: string, code: ErrorCode, exitCode: number = EXIT_ERROR): never {
+  output({ success: false, error: message, code }, exitCode);
+}
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -62,19 +130,65 @@ function getPositional(args: string[]): string[] {
   return result;
 }
 
-// Format message for display
-function formatMessage(msg: {
-  uid: number;
-  date?: Date;
-  from?: Array<{ address: string; name?: string }>;
-  subject?: string;
-  flags?: { seen?: boolean; flagged?: boolean };
-}) {
-  const date = msg.date ? new Date(msg.date).toLocaleDateString() : '';
-  const read = msg.flags?.seen ? ' ' : '•';
-  const star = msg.flags?.flagged ? '★' : ' ';
-  const fromAddr = msg.from?.[0]?.name || msg.from?.[0]?.address || 'Unknown';
-  return `${read}${star} [${msg.uid}] ${date} | ${fromAddr} | ${msg.subject || '(no subject)'}`;
+// Read stdin if available
+async function readStdin(): Promise<string | null> {
+  if (process.stdin.isTTY) {
+    return null;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8').trim() || null;
+}
+
+// Parse comma-separated UIDs
+function parseUids(input: string): number[] {
+  return input.split(',').map((s) => {
+    const uid = parseInt(s.trim(), 10);
+    if (isNaN(uid) || uid <= 0) {
+      error(`Invalid UID: ${s}`, 'INVALID_UID', EXIT_INVALID_INPUT);
+    }
+    return uid;
+  });
+}
+
+// Parse recipients (comma-separated)
+function parseRecipients(str: string | undefined): Address[] {
+  if (!str) return [];
+  return str
+    .split(',')
+    .map((addr) => addr.trim())
+    .filter(Boolean)
+    .map((address) => ({ address }));
+}
+
+// Initialize skill with first account
+async function initSkill(
+  skill: EmailSkill,
+  accountStorage: AccountStorage,
+  credStorage: CredentialStorage
+): Promise<void> {
+  const accounts = accountStorage.getAccounts();
+  if (accounts.length === 0) {
+    error('No email accounts configured. Use: email accounts add', 'NO_ACCOUNTS', EXIT_ERROR);
+  }
+
+  const config = accounts[0]!;
+  const password = await credStorage.getPassword(config.id);
+  if (!password) {
+    error(`No credentials found for account: ${config.id}`, 'NO_CREDENTIALS', EXIT_AUTH_ERROR);
+  }
+
+  try {
+    await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Connection failed';
+    if (message.includes('auth') || message.includes('credential') || message.includes('password')) {
+      error(message, 'AUTH_ERROR', EXIT_AUTH_ERROR);
+    }
+    error(message, 'CONNECTION_ERROR', EXIT_CONNECTION_ERROR);
+  }
 }
 
 async function main() {
@@ -88,160 +202,142 @@ async function main() {
   const flags = parseFlags(args);
   const positional = getPositional(args);
 
-  // Load saved accounts
-  const accounts = accountStorage.getAccounts();
-
   try {
     switch (command) {
       case 'inbox': {
-        // Check for accounts
-        if (accounts.length === 0) {
-          console.log('No email accounts configured. Use: email accounts add');
-          process.exit(0);
-        }
-
-        // Connect first account
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        } else {
-          console.error('No credentials found for account:', config.id);
-          process.exit(1);
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         const limit = parseInt(flags.limit as string) || 20;
-        const messages = await skill.inbox({ limit });
+        const folder = (flags.folder as string) || 'INBOX';
+        const messages = await skill.inbox({ limit, folder });
 
-        console.log(`\nInbox (${messages.length} messages):\n`);
-        for (const msg of messages) {
-          console.log(formatMessage(msg));
-        }
+        success({
+          folder,
+          count: messages.length,
+          messages: messages.map((msg) => ({
+            uid: msg.uid,
+            date: msg.date,
+            from: msg.from,
+            subject: msg.subject,
+            flags: msg.flags,
+          })),
+        });
         break;
       }
 
       case 'read': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email read <uid>');
-          process.exit(1);
+          error('Usage: email read <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         const message = await skill.read(uid);
-        const fromAddr = message.from?.[0]?.name || message.from?.[0]?.address || 'Unknown';
-        const toAddrs = message.to?.map((a) => a.name || a.address).join(', ') || '';
 
-        console.log('\n-------------------------------------------');
-        console.log(`From: ${fromAddr}`);
-        console.log(`To: ${toAddrs}`);
-        console.log(`Date: ${message.date}`);
-        console.log(`Subject: ${message.subject}`);
-        console.log('-------------------------------------------\n');
-        console.log(message.bodyText || message.bodyHtml || '(no content)');
+        success({
+          uid: message.uid,
+          messageId: message.messageId,
+          date: message.date,
+          from: message.from,
+          to: message.to,
+          cc: message.cc,
+          subject: message.subject,
+          flags: message.flags,
+          bodyText: message.bodyText,
+          bodyHtml: message.bodyHtml,
+          attachments: message.attachments.map((a) => ({
+            filename: a.filename,
+            contentType: a.contentType,
+            size: a.size,
+          })),
+        });
         break;
       }
 
       case 'search': {
         const query = positional[0] || (flags.query as string);
         if (!query) {
-          console.error('Usage: email search <query>');
-          process.exit(1);
+          error('Usage: email search <query>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
+        await initSkill(skill, accountStorage, credStorage);
+        const limit = parseInt(flags.limit as string) || 10;
+        const results = await skill.search(query, { limit });
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
-        const results = await skill.search(query);
-        console.log(`\nSearch results for "${query}":\n`);
-        for (const result of results) {
-          console.log(`[${result.uid}] ${result.subject} (score: ${result.score.toFixed(2)})`);
-        }
+        success({
+          query,
+          count: results.length,
+          results: results.map((r) => ({
+            uid: r.uid,
+            subject: r.subject,
+            score: r.score,
+          })),
+        });
         break;
       }
 
       case 'folders': {
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         const folders = await skill.folders();
-        console.log('\nFolders:\n');
-        for (const folder of folders) {
-          const count = folder.exists ? ` (${folder.exists})` : '';
-          console.log(`  ${folder.name}${count}`);
-        }
+
+        success({
+          count: folders.length,
+          folders: folders.map((f) => ({
+            name: f.name,
+            path: f.path,
+            specialUse: f.specialUse,
+            exists: f.exists,
+            unseen: f.unseen,
+          })),
+        });
         break;
       }
 
       case 'archive': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email archive <uid>');
-          process.exit(1);
+          error('Usage: email archive <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         await skill.archive(uid);
-        console.log(`Archived message ${uid}`);
+
+        success({ uid, action: 'archived' });
         break;
       }
 
       case 'delete': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email delete <uid>');
-          process.exit(1);
+          error('Usage: email delete <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         await skill.delete(uid);
-        console.log(`Deleted message ${uid}`);
+
+        success({ uid, action: 'deleted' });
+        break;
+      }
+
+      case 'delete-many': {
+        const uidArg = positional[0];
+        if (!uidArg) {
+          error('Usage: email delete-many <uid1,uid2,uid3>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
+        }
+
+        const uids = parseUids(uidArg);
+        await initSkill(skill, accountStorage, credStorage);
+
+        const results: { uid: number; success: boolean; error?: string }[] = [];
+        for (const uid of uids) {
+          try {
+            await skill.delete(uid);
+            results.push({ uid, success: true });
+          } catch (err) {
+            results.push({ uid, success: false, error: err instanceof Error ? err.message : 'Unknown error' });
+          }
+        }
+
+        success({ action: 'delete-many', results, total: uids.length, succeeded: results.filter((r) => r.success).length });
         break;
       }
 
@@ -249,107 +345,112 @@ async function main() {
         const uid = parseInt(positional[0] || '');
         const targetFolder = positional[1];
         if (!uid || !targetFolder) {
-          console.error('Usage: email move <uid> <folder>');
-          process.exit(1);
+          error('Usage: email move <uid> <folder>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         await skill.move(uid, targetFolder);
-        console.log(`Moved message ${uid} to ${targetFolder}`);
+
+        success({ uid, action: 'moved', folder: targetFolder });
+        break;
+      }
+
+      case 'move-many': {
+        const uidArg = positional[0];
+        const targetFolder = positional[1];
+        if (!uidArg || !targetFolder) {
+          error('Usage: email move-many <uid1,uid2,uid3> <folder>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
+        }
+
+        const uids = parseUids(uidArg);
+        await initSkill(skill, accountStorage, credStorage);
+
+        const results: { uid: number; success: boolean; error?: string }[] = [];
+        for (const uid of uids) {
+          try {
+            await skill.move(uid, targetFolder);
+            results.push({ uid, success: true });
+          } catch (err) {
+            results.push({ uid, success: false, error: err instanceof Error ? err.message : 'Unknown error' });
+          }
+        }
+
+        success({ action: 'move-many', folder: targetFolder, results, total: uids.length, succeeded: results.filter((r) => r.success).length });
         break;
       }
 
       case 'star': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email star <uid>');
-          process.exit(1);
+          error('Usage: email star <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
+        await initSkill(skill, accountStorage, credStorage);
+        const unstar = flags.unstar === true;
+        await skill.star(uid, !unstar);
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
-        await skill.star(uid, true);
-        console.log(`Starred message ${uid}`);
+        success({ uid, action: unstar ? 'unstarred' : 'starred' });
         break;
       }
 
       case 'mark-read': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email mark-read <uid>');
-          process.exit(1);
+          error('Usage: email mark-read <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
+        await initSkill(skill, accountStorage, credStorage);
+        const unread = flags.unread === true;
+        await skill.markRead(uid, !unread);
+
+        success({ uid, action: unread ? 'marked-unread' : 'marked-read' });
+        break;
+      }
+
+      case 'mark-read-many': {
+        const uidArg = positional[0];
+        if (!uidArg) {
+          error('Usage: email mark-read-many <uid1,uid2,uid3>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+        const uids = parseUids(uidArg);
+        const unread = flags.unread === true;
+        await initSkill(skill, accountStorage, credStorage);
+
+        const results: { uid: number; success: boolean; error?: string }[] = [];
+        for (const uid of uids) {
+          try {
+            await skill.markRead(uid, !unread);
+            results.push({ uid, success: true });
+          } catch (err) {
+            results.push({ uid, success: false, error: err instanceof Error ? err.message : 'Unknown error' });
+          }
         }
 
-        await skill.markRead(uid, true);
-        console.log(`Marked message ${uid} as read`);
+        success({ action: unread ? 'mark-unread-many' : 'mark-read-many', results, total: uids.length, succeeded: results.filter((r) => r.success).length });
         break;
       }
 
       case 'attachments': {
         const uid = parseInt(positional[0] || '');
         if (!uid) {
-          console.error('Usage: email attachments <uid>');
-          process.exit(1);
+          error('Usage: email attachments <uid>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
-
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
+        await initSkill(skill, accountStorage, credStorage);
         const attachments = await skill.listAttachments(uid);
-        if (attachments.length === 0) {
-          console.log('\nNo attachments found.');
-        } else {
-          console.log(`\nAttachments for message ${uid}:\n`);
-          attachments.forEach((att, index) => {
-            const sizeStr = att.size >= 1024 * 1024
-              ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
-              : att.size >= 1024
-                ? `${(att.size / 1024).toFixed(1)} KB`
-                : `${att.size} bytes`;
-            console.log(`  [${index}] ${att.filename}`);
-            console.log(`      Type: ${att.contentType}`);
-            console.log(`      Size: ${sizeStr}`);
-            console.log(`      Part: ${att.partId}`);
-          });
-        }
+
+        success({
+          uid,
+          count: attachments.length,
+          attachments: attachments.map((att, index) => ({
+            index,
+            partId: att.partId,
+            filename: att.filename,
+            contentType: att.contentType,
+            size: att.size,
+          })),
+        });
         break;
       }
 
@@ -359,148 +460,90 @@ async function main() {
         const outputPath = flags.output as string;
 
         if (!uid) {
-          console.error('Usage: email download <uid> [index] [--output path]');
-          console.error('  index: 0-based attachment index (default: 0, or "all" for all attachments)');
-          console.error('  --output: directory or file path for the download');
-          process.exit(1);
+          error('Usage: email download <uid> [index] [--output path]', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
+        await initSkill(skill, accountStorage, credStorage);
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (password) {
-          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-        }
-
-        // Get attachment list first
         const attachments = await skill.listAttachments(uid);
         if (attachments.length === 0) {
-          console.error('No attachments found for this message.');
-          process.exit(1);
+          error('No attachments found for this message', 'NOT_FOUND', EXIT_NOT_FOUND);
         }
 
-        // Determine which attachments to download
         let indicesToDownload: number[];
         if (indexArg === 'all') {
           indicesToDownload = attachments.map((_, i) => i);
         } else {
           const index = indexArg !== undefined ? parseInt(indexArg) : 0;
           if (isNaN(index) || index < 0 || index >= attachments.length) {
-            console.error(`Invalid index. Available indices: 0-${attachments.length - 1}`);
-            process.exit(1);
+            error(`Invalid index. Available indices: 0-${attachments.length - 1}`, 'INVALID_INPUT', EXIT_INVALID_INPUT);
           }
           indicesToDownload = [index];
         }
 
-        // Download each attachment
+        const downloaded: { index: number; filename: string; path: string; size: number }[] = [];
+
         for (const index of indicesToDownload) {
           const att = attachments[index]!;
           const { filename, content } = await skill.downloadAttachment(uid, att.partId);
 
-          // Determine output path
           let destPath: string;
           if (outputPath) {
             if (indicesToDownload.length === 1 && !outputPath.endsWith('/')) {
-              // Single file: use outputPath as the file path
               destPath = outputPath;
             } else {
-              // Multiple files or directory: use outputPath as directory
               destPath = path.join(outputPath, filename);
             }
           } else {
             destPath = filename;
           }
 
-          // Create directory if needed
           const dir = path.dirname(destPath);
           if (dir !== '.') {
             await fs.mkdir(dir, { recursive: true });
           }
 
           await fs.writeFile(destPath, content);
-          console.log(`Downloaded: ${destPath} (${content.length} bytes)`);
+          downloaded.push({ index, filename, path: destPath, size: content.length });
         }
+
+        success({ uid, downloaded });
         break;
       }
 
       case 'reply': {
         const uid = parseInt(positional[0] || '');
-        const body = flags.body as string;
-        const replyAll = !!flags.all;
-
         if (!uid) {
-          console.error('Usage: email reply <uid> --body "message" [--all]');
-          process.exit(1);
+          error('Usage: email reply <uid> --body "message" [--all]', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
+        let body = flags.body as string;
+        if (!body && flags.stdin) {
+          body = (await readStdin()) || '';
+        }
         if (!body) {
-          console.error('Reply body is required. Use: --body "your message"');
-          process.exit(1);
+          error('Reply body is required. Use --body or --stdin', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
-        }
+        await initSkill(skill, accountStorage, credStorage);
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (!password) {
-          console.error('No credentials found for account:', config.id);
-          process.exit(1);
-        }
-        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
-
-        // Import command handler for reply
         const { EmailCommandHandler } = await import('./skill/commands.js');
         const handler = new EmailCommandHandler(skill);
 
-        // First, show what we're replying to
-        const original = await skill.read(uid);
-        const fromAddr = original.from?.[0]?.name || original.from?.[0]?.address || 'Unknown';
-        const replyType = replyAll ? 'Reply-all' : 'Reply';
-
-        console.log(`\n📧 ${replyType} to message:`);
-        console.log(`   From: ${fromAddr}`);
-        console.log(`   Subject: ${original.subject}`);
-        console.log(`   Your reply: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
-        console.log(`   From: ${config.email}`);
-
-        // Check autonomy level for confirmation
-        const settings = skill.getSettings();
-        if (settings.autonomyLevel !== 'L3') {
-          console.log('\n⚠️  Confirmation required (autonomy level: ' + settings.autonomyLevel + ')');
-          
-          const readline = await import('readline');
-          const rl = readline.createInterface({
-            input: process.stdin,
-            output: process.stdout,
-          });
-
-          const answer = await new Promise<string>((resolve) => {
-            rl.question(`   Send this ${replyType.toLowerCase()}? (yes/no): `, resolve);
-          });
-          rl.close();
-
-          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
-            console.log('   Cancelled.');
-            process.exit(0);
-          }
-        }
-
-        // Set autonomy to L3 temporarily to allow sending
+        // Force L3 autonomy for agent usage (no confirmation)
         skill.setAutonomyLevel('L3');
 
+        const replyAll = !!flags.all;
         const result = await handler.reply(uid, { body, replyAll, send: true });
+
         if (result.success) {
-          console.log(`\n✅ ${result.message}`);
+          success({
+            uid,
+            action: replyAll ? 'reply-all' : 'reply',
+            messageId: (result.data as { messageId?: string })?.messageId,
+          });
         } else {
-          console.error('\n❌ Failed:', result.error);
-          process.exit(1);
+          error(result.error || 'Failed to send reply', 'SEND_FAILED', EXIT_ERROR);
         }
         break;
       }
@@ -508,113 +551,59 @@ async function main() {
       case 'forward': {
         const uid = parseInt(positional[0] || '');
         const to = flags.to as string;
-        const body = flags.body as string;
 
         if (!uid || !to) {
-          console.error('Usage: email forward <uid> --to "recipient@example.com" [--body "optional note"]');
-          process.exit(1);
+          error('Usage: email forward <uid> --to "recipient@example.com" [--body "note"]', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
+        let body = flags.body as string;
+        if (!body && flags.stdin) {
+          body = (await readStdin()) || '';
         }
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (!password) {
-          console.error('No credentials found for account:', config.id);
-          process.exit(1);
-        }
-        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+        await initSkill(skill, accountStorage, credStorage);
 
-        // Import command handler for forward
         const { EmailCommandHandler } = await import('./skill/commands.js');
         const handler = new EmailCommandHandler(skill);
 
-        // First, show what we're forwarding
-        const original = await skill.read(uid);
-
-        console.log(`\n📧 Forward message:`);
-        console.log(`   Subject: ${original.subject}`);
-        console.log(`   To: ${to}`);
-        if (body) {
-          console.log(`   Note: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
-        }
-        console.log(`   From: ${config.email}`);
-
-        // Check autonomy level for confirmation
-        const settings = skill.getSettings();
-        if (settings.autonomyLevel !== 'L3') {
-          console.log('\n⚠️  Confirmation required (autonomy level: ' + settings.autonomyLevel + ')');
-          
-          const readline = await import('readline');
-          const rl = readline.createInterface({
-            input: process.stdin,
-            output: process.stdout,
-          });
-
-          const answer = await new Promise<string>((resolve) => {
-            rl.question('   Forward this email? (yes/no): ', resolve);
-          });
-          rl.close();
-
-          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
-            console.log('   Cancelled.');
-            process.exit(0);
-          }
-        }
-
-        // Set autonomy to L3 temporarily to allow sending
         skill.setAutonomyLevel('L3');
 
         const result = await handler.forward(uid, to, { body, send: true });
+
         if (result.success) {
-          console.log(`\n✅ ${result.message}`);
+          success({
+            uid,
+            action: 'forward',
+            to,
+            messageId: (result.data as { messageId?: string })?.messageId,
+          });
         } else {
-          console.error('\n❌ Failed:', result.error);
-          process.exit(1);
+          error(result.error || 'Failed to forward email', 'SEND_FAILED', EXIT_ERROR);
         }
         break;
       }
 
       case 'send': {
-        // Parse recipients (comma-separated)
-        const parseRecipients = (str: string | undefined): Address[] => {
-          if (!str) return [];
-          return str.split(',').map((addr) => addr.trim()).filter(Boolean).map((address) => ({ address }));
-        };
-
         const to = parseRecipients(flags.to as string);
         const cc = parseRecipients(flags.cc as string);
         const bcc = parseRecipients(flags.bcc as string);
         const subject = (flags.subject as string) || '';
-        const body = (flags.body as string) || '';
 
         if (to.length === 0) {
-          console.error('Usage: email send --to <recipients> --subject <subject> --body <body> [--cc <cc>] [--bcc <bcc>]');
-          console.error('  Recipients can be comma-separated: --to "a@b.com,c@d.com"');
-          process.exit(1);
+          error('Usage: email send --to <recipients> --subject <subject> [--body <body>] [--stdin]', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
         }
 
-        if (accounts.length === 0) {
-          console.error('No email accounts configured.');
-          process.exit(1);
+        let body = flags.body as string;
+        if (!body && flags.stdin) {
+          body = (await readStdin()) || '';
         }
+        body = body || '';
 
-        const config = accounts[0]!;
-        const password = await credStorage.getPassword(config.id);
-        if (!password) {
-          console.error('No credentials found for account:', config.id);
-          process.exit(1);
-        }
-        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+        await initSkill(skill, accountStorage, credStorage);
 
-        // Get current settings (includes autonomy level)
-        const settings = skill.getSettings();
-        const autonomyLevel = settings.autonomyLevel;
+        // Force L3 autonomy for agent usage
+        skill.setAutonomyLevel('L3');
 
-        // Build draft
         const draft: Draft = {
           to,
           cc,
@@ -627,63 +616,29 @@ async function main() {
           references: [],
         };
 
-        // Log the email details
-        console.log('\n📧 Email to send:');
-        console.log(`   To: ${to.map((a) => a.address).join(', ')}`);
-        if (cc.length > 0) console.log(`   Cc: ${cc.map((a) => a.address).join(', ')}`);
-        if (bcc.length > 0) console.log(`   Bcc: ${bcc.map((a) => a.address).join(', ')}`);
-        console.log(`   Subject: ${subject}`);
-        console.log(`   Body: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
-        console.log(`   From: ${config.email}`);
-        console.log(`   Autonomy: ${autonomyLevel}`);
-
-        // L0, L1, L2 require confirmation; L3 is autonomous
-        if (autonomyLevel !== 'L3') {
-          console.log('\n⚠️  Confirmation required (autonomy level: ' + autonomyLevel + ')');
-          console.log('   To auto-send, set autonomy to L3: email settings --autonomy L3');
-          
-          // For non-L3, we need stdin confirmation
-          const readline = await import('readline');
-          const rl = readline.createInterface({
-            input: process.stdin,
-            output: process.stdout,
-          });
-
-          const answer = await new Promise<string>((resolve) => {
-            rl.question('   Send this email? (yes/no): ', resolve);
-          });
-          rl.close();
-
-          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
-            console.log('   Cancelled.');
-            process.exit(0);
-          }
-        }
-
-        // Override skill autonomy temporarily for the send
-        skill.setAutonomyLevel('L3');
-        
         const result = await skill.send(draft);
 
         if (result.success) {
-          console.log(`\n✅ Email sent successfully!`);
-          if (result.messageId) {
-            console.log(`   Message-ID: ${result.messageId}`);
-          }
+          success({
+            action: 'send',
+            to: to.map((a) => a.address),
+            subject,
+            messageId: result.messageId,
+          });
         } else {
-          console.error(`\n❌ Failed to send email: ${result.error}`);
-          process.exit(1);
+          error(result.error || 'Failed to send email', 'SEND_FAILED', EXIT_ERROR);
         }
         break;
       }
 
       case 'accounts': {
         const subcommand = positional[0];
+        const accounts = accountStorage.getAccounts();
 
         if (subcommand === 'add') {
           const imapHost = flags['imap-host'] as string;
           const imapPort = parseInt(flags['imap-port'] as string) || 993;
-          const smtpHost = flags['smtp-host'] as string || imapHost;
+          const smtpHost = (flags['smtp-host'] as string) || imapHost;
           const smtpPort = parseInt(flags['smtp-port'] as string) || 587;
           const email = flags.email as string;
           const password = flags.password as string;
@@ -691,10 +646,11 @@ async function main() {
           const provider = (flags.provider as string) || 'imap';
 
           if (!imapHost || !email || !password) {
-            console.error(
-              'Usage: email accounts add --imap-host <host> --email <email> --password <password> [--smtp-host <host>] [--name <name>] [--provider gmail|outlook|imap]'
+            error(
+              'Usage: email accounts add --imap-host <host> --email <email> --password <password>',
+              'MISSING_ARGUMENT',
+              EXIT_INVALID_INPUT
             );
-            process.exit(1);
           }
 
           const config: AccountConfig = {
@@ -703,39 +659,33 @@ async function main() {
             email,
             provider: provider as 'gmail' | 'outlook' | 'icloud' | 'yahoo' | 'fastmail' | 'protonmail' | 'imap',
             authMethod: 'password',
-            imap: {
-              host: imapHost,
-              port: imapPort,
-              secure: true,
-            },
-            smtp: {
-              host: smtpHost,
-              port: smtpPort,
-              secure: false,
-            },
+            imap: { host: imapHost, port: imapPort, secure: true },
+            smtp: { host: smtpHost, port: smtpPort, secure: false },
           };
 
           accountStorage.saveAccount(config);
           await credStorage.setPassword(config.id, password);
-          console.log(`Added account: ${config.id}`);
+
+          success({ action: 'add', account: { id: config.id, name: config.name, email: config.email } });
         } else if (subcommand === 'remove') {
           const id = positional[1];
           if (!id) {
-            console.error('Usage: email accounts remove <account-id>');
-            process.exit(1);
+            error('Usage: email accounts remove <account-id>', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
           }
           accountStorage.removeAccount(id);
           await credStorage.deletePassword(id);
-          console.log(`Removed account: ${id}`);
+
+          success({ action: 'remove', accountId: id });
         } else {
-          console.log('\nConfigured accounts:\n');
-          if (accounts.length === 0) {
-            console.log('  (none)');
-          } else {
-            for (const acc of accounts) {
-              console.log(`  ${acc.id}: ${acc.name} (${acc.email})`);
-            }
-          }
+          success({
+            count: accounts.length,
+            accounts: accounts.map((acc) => ({
+              id: acc.id,
+              name: acc.name,
+              email: acc.email,
+              provider: acc.provider,
+            })),
+          });
         }
         break;
       }
@@ -743,117 +693,72 @@ async function main() {
       case 'settings': {
         if (flags.autonomy) {
           const level = flags.autonomy as AutonomyLevel;
+          if (!['L0', 'L1', 'L2', 'L3'].includes(level)) {
+            error('Invalid autonomy level. Use: L0, L1, L2, or L3', 'INVALID_INPUT', EXIT_INVALID_INPUT);
+          }
           skill.setAutonomyLevel(level);
-          console.log(`Autonomy level set to ${level}`);
+          success({ action: 'set-autonomy', level });
         } else {
           const settings = skill.getSettings();
-          console.log('\nCurrent settings:\n');
-          console.log(JSON.stringify(settings, null, 2));
+          success({ settings });
         }
         break;
       }
 
       case 'help':
-      default:
-        console.log(`
-@clawdbot/email CLI
-
-Commands:
-  inbox       List inbox messages
-              --limit 20
-
-  read        Read a specific message
-              email read <uid>
-
-  search      Semantic search across emails
-              email search "project deadlines"
-
-  folders     List all email folders
-
-  attachments List attachments for a message
-              email attachments <uid>
-              Shows filename, type, size, and part ID for each attachment.
-
-  download    Download attachment(s) from a message
-              email download <uid> [index] [--output path]
-              Arguments:
-                index     0-based attachment index (default: 0)
-                          Use "all" to download all attachments
-              Options:
-                --output  File path or directory for download
-                          If omitted, saves to current directory
-              Examples:
-                email download 123                  - Download first attachment
-                email download 123 2                - Download third attachment
-                email download 123 all              - Download all attachments
-                email download 123 0 --output /tmp  - Save to specific directory
-
-  archive     Archive a message
-              email archive <uid>
-
-  delete      Delete a message (move to trash)
-              email delete <uid>
-
-  move        Move message to folder
-              email move <uid> <folder>
-
-  star        Star/flag a message
-              email star <uid>
-
-  mark-read   Mark message as read
-              email mark-read <uid>
-
-  reply       Reply to a message
-              email reply <uid> --body "your reply" [--all]
-              Options:
-                --body    Your reply message (required)
-                --all     Reply to all recipients
-              The original message is quoted below your reply.
-              Sets In-Reply-To and References headers for proper threading.
-
-  forward     Forward a message
-              email forward <uid> --to "recipient@example.com" [--body "note"]
-              Options:
-                --to      Forward recipient (required)
-                --body    Optional note to include above forwarded message
-              Original message is quoted with sender/date/subject header.
-
-  send        Send an email
-              email send --to <recipients> --subject <subject> --body <body>
-              Options:
-                --to      Recipient(s), comma-separated for multiple
-                --subject Email subject line
-                --body    Email body text
-                --cc      CC recipient(s), comma-separated (optional)
-                --bcc     BCC recipient(s), comma-separated (optional)
-              Example:
-                email send --to "user@example.com" --subject "Hello" --body "Hi there!"
-                email send --to "a@b.com,c@d.com" --cc "e@f.com" --subject "Team" --body "Meeting at 3"
-
-  accounts    Manage email accounts
-              email accounts                        - List accounts
-              email accounts add --imap-host <host> --email <email> --password <pass>
-                [--smtp-host <host>] [--name <name>] [--provider gmail|outlook|imap]
-              email accounts remove <id>            - Remove account
-
-  settings    View/update settings
-              email settings                        - Show settings
-              email settings --autonomy L1          - Set autonomy level
-
-Autonomy Levels:
-  L0 - Manual: All actions require confirmation
-  L1 - Assisted: Read actions auto, writes need confirmation
-  L2 - Supervised: Most actions auto, sends need confirmation
-  L3 - Autonomous: Full automation (use with caution)
-
-Environment:
-  EMAIL_CONFIG_PATH  Path to config directory (default: ~/.clawdbot/email)
-`);
+        success({
+          version: '0.1.0',
+          commands: [
+            { name: 'inbox', args: '[--limit N] [--folder NAME]', description: 'List inbox messages' },
+            { name: 'read', args: '<uid>', description: 'Read a specific message' },
+            { name: 'search', args: '<query> [--limit N]', description: 'Semantic search' },
+            { name: 'folders', args: '', description: 'List all folders' },
+            { name: 'attachments', args: '<uid>', description: 'List attachments' },
+            { name: 'download', args: '<uid> [index|all] [--output path]', description: 'Download attachment(s)' },
+            { name: 'archive', args: '<uid>', description: 'Archive message' },
+            { name: 'delete', args: '<uid>', description: 'Delete message' },
+            { name: 'delete-many', args: '<uid1,uid2,...>', description: 'Delete multiple messages' },
+            { name: 'move', args: '<uid> <folder>', description: 'Move message to folder' },
+            { name: 'move-many', args: '<uid1,uid2,...> <folder>', description: 'Move multiple messages' },
+            { name: 'star', args: '<uid> [--unstar]', description: 'Star/unstar message' },
+            { name: 'mark-read', args: '<uid> [--unread]', description: 'Mark message read/unread' },
+            { name: 'mark-read-many', args: '<uid1,uid2,...> [--unread]', description: 'Mark multiple messages read/unread' },
+            { name: 'send', args: '--to <addr> --subject <subj> [--body <body>] [--stdin] [--cc <cc>] [--bcc <bcc>]', description: 'Send email' },
+            { name: 'reply', args: '<uid> --body <body> [--all] [--stdin]', description: 'Reply to message' },
+            { name: 'forward', args: '<uid> --to <addr> [--body <note>] [--stdin]', description: 'Forward message' },
+            { name: 'accounts', args: '[add|remove]', description: 'Manage accounts' },
+            { name: 'settings', args: '[--autonomy L0|L1|L2|L3]', description: 'View/update settings' },
+          ],
+          exitCodes: {
+            0: 'Success',
+            1: 'General error',
+            2: 'Not found',
+            3: 'Invalid input',
+            4: 'Authentication error',
+            5: 'Connection error',
+          },
+        });
         break;
+
+      default:
+        if (!command) {
+          error('No command specified. Use: email help', 'MISSING_ARGUMENT', EXIT_INVALID_INPUT);
+        }
+        error(`Unknown command: ${command}. Use: email help`, 'UNKNOWN_COMMAND', EXIT_INVALID_INPUT);
     }
   } catch (err) {
-    console.error('Error:', (err as Error).message);
-    process.exit(1);
+    const message = err instanceof Error ? err.message : 'Unknown error';
+
+    // Try to categorize the error
+    if (message.includes('not found') || message.includes('No such') || message.includes('does not exist')) {
+      error(message, 'NOT_FOUND', EXIT_NOT_FOUND);
+    } else if (message.includes('auth') || message.includes('credential') || message.includes('password') || message.includes('login')) {
+      error(message, 'AUTH_ERROR', EXIT_AUTH_ERROR);
+    } else if (message.includes('connect') || message.includes('ECONNREFUSED') || message.includes('timeout') || message.includes('network')) {
+      error(message, 'CONNECTION_ERROR', EXIT_CONNECTION_ERROR);
+    } else {
+      error(message, 'GENERAL_ERROR', EXIT_ERROR);
+    }
   }
 }
 
