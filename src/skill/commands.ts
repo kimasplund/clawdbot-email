@@ -241,11 +241,14 @@ export class EmailCommandHandler {
 
   /**
    * /email reply <uid> - Reply to a message
+   *
+   * If body is provided and send is true, sends immediately.
+   * Otherwise creates a draft for editing.
    */
   async reply(
     uid: number,
-    options: { replyAll?: boolean; body?: string } = {}
-  ): Promise<CommandResult<ReplyResult>> {
+    options: { replyAll?: boolean; body?: string; send?: boolean } = {}
+  ): Promise<CommandResult<ReplyResult | SendResult>> {
     const original = await this.skill.read(uid);
     const draft = await this.composer.createReply(original, {
       replyAll: options.replyAll,
@@ -253,7 +256,43 @@ export class EmailCommandHandler {
     });
 
     if (options.body) {
-      draft.bodyText = options.body + (draft.bodyText || '');
+      draft.bodyText = options.body + '\n' + (draft.bodyText || '');
+    }
+
+    // If send flag is set and body provided, send immediately
+    if (options.send && options.body) {
+      const validation = await this.composer.validateDraft(draft);
+      if (!validation.valid) {
+        return {
+          success: false,
+          error: `Draft has issues: ${validation.issues.map((i) => i.message).join(', ')}`,
+          data: { validation },
+        };
+      }
+
+      // Convert ComposerDraft to Draft for sending
+      const sendDraft = {
+        to: draft.to,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        subject: draft.subject,
+        bodyText: draft.bodyText,
+        bodyHtml: draft.bodyHtml,
+        attachments: draft.attachments,
+        inReplyTo: draft.inReplyTo,
+        references: draft.references,
+      };
+
+      const result = await this.skill.send(sendDraft);
+      const replyType = options.replyAll ? 'Reply-all' : 'Reply';
+
+      return {
+        success: result.success,
+        data: result,
+        message: result.success
+          ? `${replyType} sent to ${this.formatSender(original.from)} (ID: ${result.messageId})`
+          : `Failed to send: ${result.error}`,
+      };
     }
 
     return {
@@ -269,17 +308,55 @@ export class EmailCommandHandler {
 
   /**
    * /email forward <uid> <to> - Forward a message
+   *
+   * If send flag is set, sends immediately with optional note.
+   * Otherwise creates a draft for editing.
    */
   async forward(
     uid: number,
     to: string,
-    options: { note?: string } = {}
-  ): Promise<CommandResult<ForwardResult>> {
+    options: { body?: string; send?: boolean } = {}
+  ): Promise<CommandResult<ForwardResult | SendResult>> {
     const original = await this.skill.read(uid);
     const draft = await this.composer.createForward(original, [{ address: to }]);
 
-    if (options.note) {
-      draft.bodyText = options.note + '\n\n' + (draft.bodyText || '');
+    if (options.body) {
+      draft.bodyText = options.body + '\n\n' + (draft.bodyText || '');
+    }
+
+    // If send flag is set, send immediately
+    if (options.send) {
+      const validation = await this.composer.validateDraft(draft);
+      if (!validation.valid) {
+        return {
+          success: false,
+          error: `Draft has issues: ${validation.issues.map((i) => i.message).join(', ')}`,
+          data: { validation },
+        };
+      }
+
+      // Convert ComposerDraft to Draft for sending
+      const sendDraft = {
+        to: draft.to,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        subject: draft.subject,
+        bodyText: draft.bodyText,
+        bodyHtml: draft.bodyHtml,
+        attachments: draft.attachments,
+        inReplyTo: draft.inReplyTo,
+        references: draft.references,
+      };
+
+      const result = await this.skill.send(sendDraft);
+
+      return {
+        success: result.success,
+        data: result,
+        message: result.success
+          ? `Forwarded "${original.subject}" to ${to} (ID: ${result.messageId})`
+          : `Failed to forward: ${result.error}`,
+      };
     }
 
     return {

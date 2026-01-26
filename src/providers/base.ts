@@ -7,6 +7,7 @@ import type {
   Draft,
   SendResult,
   MessageFlags,
+  AttachmentInfo,
 } from '../types/index.js';
 
 /**
@@ -40,6 +41,10 @@ export interface EmailProvider {
   setFlags(folder: string, uid: number, flags: Partial<MessageFlags>): Promise<void>;
   addLabels?(folder: string, uid: number, labels: string[]): Promise<void>;
   removeLabels?(folder: string, uid: number, labels: string[]): Promise<void>;
+
+  // Attachments
+  listAttachments(folder: string, uid: number): Promise<AttachmentInfo[]>;
+  downloadAttachment(folder: string, uid: number, partId: string): Promise<{ filename: string; contentType: string; content: Buffer }>;
 
   // Real-time (optional)
   onNewMessage?(callback: (message: MessageHeaders) => void): void;
@@ -76,6 +81,8 @@ export abstract class BaseProvider implements EmailProvider {
   abstract copyMessage(folder: string, uid: number, targetFolder: string): Promise<void>;
   abstract deleteMessage(folder: string, uid: number): Promise<void>;
   abstract setFlags(folder: string, uid: number, flags: Partial<MessageFlags>): Promise<void>;
+  abstract listAttachments(folder: string, uid: number): Promise<AttachmentInfo[]>;
+  abstract downloadAttachment(folder: string, uid: number, partId: string): Promise<{ filename: string; contentType: string; content: Buffer }>;
 
   /**
    * Get standard folder path for special folders (handles provider differences)

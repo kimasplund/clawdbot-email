@@ -306,6 +306,26 @@ export class EmailSkill {
   }
 
   // ============================================================================
+  // Attachments
+  // ============================================================================
+
+  /**
+   * List attachments for a message
+   */
+  async listAttachments(uid: number): Promise<import('./types/index.js').AttachmentInfo[]> {
+    const provider = this.getActiveProvider();
+    return provider.listAttachments(this.context.folder, uid);
+  }
+
+  /**
+   * Download a specific attachment
+   */
+  async downloadAttachment(uid: number, partId: string): Promise<{ filename: string; contentType: string; content: Buffer }> {
+    const provider = this.getActiveProvider();
+    return provider.downloadAttachment(this.context.folder, uid, partId);
+  }
+
+  // ============================================================================
   // Indexing
   // ============================================================================
 

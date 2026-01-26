@@ -61,6 +61,17 @@ export const AttachmentSchema = z.object({
 });
 export type Attachment = z.infer<typeof AttachmentSchema>;
 
+// Attachment info for listing (without content)
+export const AttachmentInfoSchema = z.object({
+  partId: z.string(), // IMAP body part identifier (e.g., "1.2", "2")
+  filename: z.string(),
+  contentType: z.string(),
+  size: z.number(),
+  encoding: z.string().optional(),
+  contentId: z.string().optional(),
+});
+export type AttachmentInfo = z.infer<typeof AttachmentInfoSchema>;
+
 export const MessageFlagsSchema = z.object({
   seen: z.boolean().default(false),
   flagged: z.boolean().default(false),

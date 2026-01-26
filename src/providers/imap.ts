@@ -13,6 +13,7 @@ import type {
   MessageFlags,
   Address,
   Attachment,
+  AttachmentInfo,
 } from '../types/index.js';
 
 interface MailboxInfo {
@@ -327,6 +328,127 @@ export class ImapProvider extends BaseProvider {
 
   onNewMessage(callback: (message: MessageHeaders) => void): void {
     this.newMessageCallback = callback;
+  }
+
+  // ============================================================================
+  // Attachment Handling
+  // ============================================================================
+
+  async listAttachments(folder: string, uid: number): Promise<AttachmentInfo[]> {
+    this.ensureConnected();
+
+    const lock = await this.client!.getMailboxLock(folder);
+    try {
+      const attachments: AttachmentInfo[] = [];
+
+      for await (const msg of this.client!.fetch([uid], {
+        uid: true,
+        bodyStructure: true,
+      }, { uid: true })) {
+        if (msg.bodyStructure) {
+          this.extractAttachments(msg.bodyStructure, attachments);
+        }
+      }
+
+      return attachments;
+    } finally {
+      lock.release();
+    }
+  }
+
+  async downloadAttachment(
+    folder: string,
+    uid: number,
+    partId: string
+  ): Promise<{ filename: string; contentType: string; content: Buffer }> {
+    this.ensureConnected();
+
+    const lock = await this.client!.getMailboxLock(folder);
+    try {
+      // Use imapflow's download method which handles decoding automatically
+      const download = await this.client!.download(uid.toString(), partId, { uid: true });
+
+      // Read the stream into a buffer
+      const chunks: Buffer[] = [];
+      for await (const chunk of download.content) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const content = Buffer.concat(chunks);
+
+      return {
+        filename: download.meta.filename || `attachment-${partId}`,
+        contentType: download.meta.contentType || 'application/octet-stream',
+        content,
+      };
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Recursively extract attachments from BODYSTRUCTURE
+   */
+  private extractAttachments(
+    structure: {
+      part?: string;
+      type: string;
+      parameters?: Record<string, string>;
+      disposition?: string;
+      dispositionParameters?: Record<string, string>;
+      size?: number;
+      encoding?: string;
+      id?: string;
+      childNodes?: Array<{
+        part?: string;
+        type: string;
+        parameters?: Record<string, string>;
+        disposition?: string;
+        dispositionParameters?: Record<string, string>;
+        size?: number;
+        encoding?: string;
+        id?: string;
+        childNodes?: unknown[];
+      }>;
+    },
+    attachments: AttachmentInfo[],
+    parentPart: string = ''
+  ): void {
+    // Check if this node is an attachment
+    const isAttachment =
+      structure.disposition?.toLowerCase() === 'attachment' ||
+      (structure.disposition?.toLowerCase() === 'inline' && structure.id) ||
+      // Also consider non-text parts without inline disposition as potential attachments
+      (!structure.childNodes &&
+        structure.type &&
+        !structure.type.startsWith('text/') &&
+        !structure.type.startsWith('multipart/'));
+
+    if (isAttachment && structure.part) {
+      const filename =
+        structure.dispositionParameters?.filename ||
+        structure.parameters?.name ||
+        `attachment-${structure.part}`;
+
+      attachments.push({
+        partId: structure.part,
+        filename: filename,
+        contentType: structure.type || 'application/octet-stream',
+        size: structure.size || 0,
+        encoding: structure.encoding,
+        contentId: structure.id,
+      });
+    }
+
+    // Recursively process child nodes
+    if (structure.childNodes) {
+      for (const child of structure.childNodes) {
+        this.extractAttachments(
+          child as Parameters<typeof this.extractAttachments>[0],
+          attachments,
+          structure.part || parentPart
+        );
+      }
+    }
   }
 
   // ============================================================================

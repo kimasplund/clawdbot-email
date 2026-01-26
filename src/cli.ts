@@ -7,19 +7,24 @@
  *   email read <uid>
  *   email search "query"
  *   email folders
+ *   email attachments <uid>
+ *   email download <uid> [index] [--output path]
  *   email archive <uid>
  *   email delete <uid>
  *   email move <uid> <folder>
  *   email star <uid>
  *   email mark-read <uid>
+ *   email send --to <recipients> --subject <subject> --body <body> [--cc <cc>] [--bcc <bcc>]
  *   email accounts
  *   email settings [--autonomy L0|L1|L2|L3]
  */
 
+import { writeFile, mkdir } from 'fs/promises';
+import { dirname, join } from 'path';
 import { EmailSkill } from './index.js';
 import { AccountStorage } from './storage/accounts.js';
 import { CredentialStorage } from './storage/credentials.js';
-import type { AccountConfig, AutonomyLevel } from './types/index.js';
+import type { AccountConfig, AutonomyLevel, Draft, Address } from './types/index.js';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -310,6 +315,368 @@ async function main() {
         break;
       }
 
+      case 'attachments': {
+        const uid = parseInt(positional[0] || '');
+        if (!uid) {
+          console.error('Usage: email attachments <uid>');
+          process.exit(1);
+        }
+
+        if (accounts.length === 0) {
+          console.error('No email accounts configured.');
+          process.exit(1);
+        }
+
+        const config = accounts[0]!;
+        const password = await credStorage.getPassword(config.id);
+        if (password) {
+          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+        }
+
+        const attachments = await skill.listAttachments(uid);
+        if (attachments.length === 0) {
+          console.log('\nNo attachments found.');
+        } else {
+          console.log(`\nAttachments for message ${uid}:\n`);
+          attachments.forEach((att, index) => {
+            const sizeStr = att.size >= 1024 * 1024
+              ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
+              : att.size >= 1024
+                ? `${(att.size / 1024).toFixed(1)} KB`
+                : `${att.size} bytes`;
+            console.log(`  [${index}] ${att.filename}`);
+            console.log(`      Type: ${att.contentType}`);
+            console.log(`      Size: ${sizeStr}`);
+            console.log(`      Part: ${att.partId}`);
+          });
+        }
+        break;
+      }
+
+      case 'download': {
+        const uid = parseInt(positional[0] || '');
+        const indexArg = positional[1];
+        const outputPath = flags.output as string;
+
+        if (!uid) {
+          console.error('Usage: email download <uid> [index] [--output path]');
+          console.error('  index: 0-based attachment index (default: 0, or "all" for all attachments)');
+          console.error('  --output: directory or file path for the download');
+          process.exit(1);
+        }
+
+        if (accounts.length === 0) {
+          console.error('No email accounts configured.');
+          process.exit(1);
+        }
+
+        const config = accounts[0]!;
+        const password = await credStorage.getPassword(config.id);
+        if (password) {
+          await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+        }
+
+        // Get attachment list first
+        const attachments = await skill.listAttachments(uid);
+        if (attachments.length === 0) {
+          console.error('No attachments found for this message.');
+          process.exit(1);
+        }
+
+        // Determine which attachments to download
+        let indicesToDownload: number[];
+        if (indexArg === 'all') {
+          indicesToDownload = attachments.map((_, i) => i);
+        } else {
+          const index = indexArg !== undefined ? parseInt(indexArg) : 0;
+          if (isNaN(index) || index < 0 || index >= attachments.length) {
+            console.error(`Invalid index. Available indices: 0-${attachments.length - 1}`);
+            process.exit(1);
+          }
+          indicesToDownload = [index];
+        }
+
+        // Download each attachment
+        for (const index of indicesToDownload) {
+          const att = attachments[index]!;
+          const { filename, content } = await skill.downloadAttachment(uid, att.partId);
+
+          // Determine output path
+          let destPath: string;
+          if (outputPath) {
+            if (indicesToDownload.length === 1 && !outputPath.endsWith('/')) {
+              // Single file: use outputPath as the file path
+              destPath = outputPath;
+            } else {
+              // Multiple files or directory: use outputPath as directory
+              destPath = path.join(outputPath, filename);
+            }
+          } else {
+            destPath = filename;
+          }
+
+          // Create directory if needed
+          const dir = path.dirname(destPath);
+          if (dir !== '.') {
+            await fs.mkdir(dir, { recursive: true });
+          }
+
+          await fs.writeFile(destPath, content);
+          console.log(`Downloaded: ${destPath} (${content.length} bytes)`);
+        }
+        break;
+      }
+
+      case 'reply': {
+        const uid = parseInt(positional[0] || '');
+        const body = flags.body as string;
+        const replyAll = !!flags.all;
+
+        if (!uid) {
+          console.error('Usage: email reply <uid> --body "message" [--all]');
+          process.exit(1);
+        }
+
+        if (!body) {
+          console.error('Reply body is required. Use: --body "your message"');
+          process.exit(1);
+        }
+
+        if (accounts.length === 0) {
+          console.error('No email accounts configured.');
+          process.exit(1);
+        }
+
+        const config = accounts[0]!;
+        const password = await credStorage.getPassword(config.id);
+        if (!password) {
+          console.error('No credentials found for account:', config.id);
+          process.exit(1);
+        }
+        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+
+        // Import command handler for reply
+        const { EmailCommandHandler } = await import('./skill/commands.js');
+        const handler = new EmailCommandHandler(skill);
+
+        // First, show what we're replying to
+        const original = await skill.read(uid);
+        const fromAddr = original.from?.[0]?.name || original.from?.[0]?.address || 'Unknown';
+        const replyType = replyAll ? 'Reply-all' : 'Reply';
+
+        console.log(`\n📧 ${replyType} to message:`);
+        console.log(`   From: ${fromAddr}`);
+        console.log(`   Subject: ${original.subject}`);
+        console.log(`   Your reply: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
+        console.log(`   From: ${config.email}`);
+
+        // Check autonomy level for confirmation
+        const settings = skill.getSettings();
+        if (settings.autonomyLevel !== 'L3') {
+          console.log('\n⚠️  Confirmation required (autonomy level: ' + settings.autonomyLevel + ')');
+          
+          const readline = await import('readline');
+          const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+          });
+
+          const answer = await new Promise<string>((resolve) => {
+            rl.question(`   Send this ${replyType.toLowerCase()}? (yes/no): `, resolve);
+          });
+          rl.close();
+
+          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
+            console.log('   Cancelled.');
+            process.exit(0);
+          }
+        }
+
+        // Set autonomy to L3 temporarily to allow sending
+        skill.setAutonomyLevel('L3');
+
+        const result = await handler.reply(uid, { body, replyAll, send: true });
+        if (result.success) {
+          console.log(`\n✅ ${result.message}`);
+        } else {
+          console.error('\n❌ Failed:', result.error);
+          process.exit(1);
+        }
+        break;
+      }
+
+      case 'forward': {
+        const uid = parseInt(positional[0] || '');
+        const to = flags.to as string;
+        const body = flags.body as string;
+
+        if (!uid || !to) {
+          console.error('Usage: email forward <uid> --to "recipient@example.com" [--body "optional note"]');
+          process.exit(1);
+        }
+
+        if (accounts.length === 0) {
+          console.error('No email accounts configured.');
+          process.exit(1);
+        }
+
+        const config = accounts[0]!;
+        const password = await credStorage.getPassword(config.id);
+        if (!password) {
+          console.error('No credentials found for account:', config.id);
+          process.exit(1);
+        }
+        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+
+        // Import command handler for forward
+        const { EmailCommandHandler } = await import('./skill/commands.js');
+        const handler = new EmailCommandHandler(skill);
+
+        // First, show what we're forwarding
+        const original = await skill.read(uid);
+
+        console.log(`\n📧 Forward message:`);
+        console.log(`   Subject: ${original.subject}`);
+        console.log(`   To: ${to}`);
+        if (body) {
+          console.log(`   Note: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
+        }
+        console.log(`   From: ${config.email}`);
+
+        // Check autonomy level for confirmation
+        const settings = skill.getSettings();
+        if (settings.autonomyLevel !== 'L3') {
+          console.log('\n⚠️  Confirmation required (autonomy level: ' + settings.autonomyLevel + ')');
+          
+          const readline = await import('readline');
+          const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+          });
+
+          const answer = await new Promise<string>((resolve) => {
+            rl.question('   Forward this email? (yes/no): ', resolve);
+          });
+          rl.close();
+
+          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
+            console.log('   Cancelled.');
+            process.exit(0);
+          }
+        }
+
+        // Set autonomy to L3 temporarily to allow sending
+        skill.setAutonomyLevel('L3');
+
+        const result = await handler.forward(uid, to, { body, send: true });
+        if (result.success) {
+          console.log(`\n✅ ${result.message}`);
+        } else {
+          console.error('\n❌ Failed:', result.error);
+          process.exit(1);
+        }
+        break;
+      }
+
+      case 'send': {
+        // Parse recipients (comma-separated)
+        const parseRecipients = (str: string | undefined): Address[] => {
+          if (!str) return [];
+          return str.split(',').map((addr) => addr.trim()).filter(Boolean).map((address) => ({ address }));
+        };
+
+        const to = parseRecipients(flags.to as string);
+        const cc = parseRecipients(flags.cc as string);
+        const bcc = parseRecipients(flags.bcc as string);
+        const subject = (flags.subject as string) || '';
+        const body = (flags.body as string) || '';
+
+        if (to.length === 0) {
+          console.error('Usage: email send --to <recipients> --subject <subject> --body <body> [--cc <cc>] [--bcc <bcc>]');
+          console.error('  Recipients can be comma-separated: --to "a@b.com,c@d.com"');
+          process.exit(1);
+        }
+
+        if (accounts.length === 0) {
+          console.error('No email accounts configured.');
+          process.exit(1);
+        }
+
+        const config = accounts[0]!;
+        const password = await credStorage.getPassword(config.id);
+        if (!password) {
+          console.error('No credentials found for account:', config.id);
+          process.exit(1);
+        }
+        await skill.addAccount({ ...config, password } as AccountConfig & { password: string });
+
+        // Get current settings (includes autonomy level)
+        const settings = skill.getSettings();
+        const autonomyLevel = settings.autonomyLevel;
+
+        // Build draft
+        const draft: Draft = {
+          to,
+          cc,
+          bcc,
+          subject,
+          bodyText: body,
+          bodyHtml: undefined,
+          attachments: [],
+          inReplyTo: undefined,
+          references: [],
+        };
+
+        // Log the email details
+        console.log('\n📧 Email to send:');
+        console.log(`   To: ${to.map((a) => a.address).join(', ')}`);
+        if (cc.length > 0) console.log(`   Cc: ${cc.map((a) => a.address).join(', ')}`);
+        if (bcc.length > 0) console.log(`   Bcc: ${bcc.map((a) => a.address).join(', ')}`);
+        console.log(`   Subject: ${subject}`);
+        console.log(`   Body: ${body.slice(0, 100)}${body.length > 100 ? '...' : ''}`);
+        console.log(`   From: ${config.email}`);
+        console.log(`   Autonomy: ${autonomyLevel}`);
+
+        // L0, L1, L2 require confirmation; L3 is autonomous
+        if (autonomyLevel !== 'L3') {
+          console.log('\n⚠️  Confirmation required (autonomy level: ' + autonomyLevel + ')');
+          console.log('   To auto-send, set autonomy to L3: email settings --autonomy L3');
+          
+          // For non-L3, we need stdin confirmation
+          const readline = await import('readline');
+          const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+          });
+
+          const answer = await new Promise<string>((resolve) => {
+            rl.question('   Send this email? (yes/no): ', resolve);
+          });
+          rl.close();
+
+          if (answer.toLowerCase() !== 'yes' && answer.toLowerCase() !== 'y') {
+            console.log('   Cancelled.');
+            process.exit(0);
+          }
+        }
+
+        // Override skill autonomy temporarily for the send
+        skill.setAutonomyLevel('L3');
+        
+        const result = await skill.send(draft);
+
+        if (result.success) {
+          console.log(`\n✅ Email sent successfully!`);
+          if (result.messageId) {
+            console.log(`   Message-ID: ${result.messageId}`);
+          }
+        } else {
+          console.error(`\n❌ Failed to send email: ${result.error}`);
+          process.exit(1);
+        }
+        break;
+      }
+
       case 'accounts': {
         const subcommand = positional[0];
 
@@ -403,6 +770,24 @@ Commands:
 
   folders     List all email folders
 
+  attachments List attachments for a message
+              email attachments <uid>
+              Shows filename, type, size, and part ID for each attachment.
+
+  download    Download attachment(s) from a message
+              email download <uid> [index] [--output path]
+              Arguments:
+                index     0-based attachment index (default: 0)
+                          Use "all" to download all attachments
+              Options:
+                --output  File path or directory for download
+                          If omitted, saves to current directory
+              Examples:
+                email download 123                  - Download first attachment
+                email download 123 2                - Download third attachment
+                email download 123 all              - Download all attachments
+                email download 123 0 --output /tmp  - Save to specific directory
+
   archive     Archive a message
               email archive <uid>
 
@@ -417,6 +802,33 @@ Commands:
 
   mark-read   Mark message as read
               email mark-read <uid>
+
+  reply       Reply to a message
+              email reply <uid> --body "your reply" [--all]
+              Options:
+                --body    Your reply message (required)
+                --all     Reply to all recipients
+              The original message is quoted below your reply.
+              Sets In-Reply-To and References headers for proper threading.
+
+  forward     Forward a message
+              email forward <uid> --to "recipient@example.com" [--body "note"]
+              Options:
+                --to      Forward recipient (required)
+                --body    Optional note to include above forwarded message
+              Original message is quoted with sender/date/subject header.
+
+  send        Send an email
+              email send --to <recipients> --subject <subject> --body <body>
+              Options:
+                --to      Recipient(s), comma-separated for multiple
+                --subject Email subject line
+                --body    Email body text
+                --cc      CC recipient(s), comma-separated (optional)
+                --bcc     BCC recipient(s), comma-separated (optional)
+              Example:
+                email send --to "user@example.com" --subject "Hello" --body "Hi there!"
+                email send --to "a@b.com,c@d.com" --cc "e@f.com" --subject "Team" --body "Meeting at 3"
 
   accounts    Manage email accounts
               email accounts                        - List accounts
