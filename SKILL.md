@@ -65,6 +65,61 @@ node ~/projects/clawdbot-email/dist/cli.js star <uid>
 node ~/projects/clawdbot-email/dist/cli.js mark-read <uid>
 ```
 
+### Compose and send email
+```bash
+# Simple send
+node ~/projects/clawdbot-email/dist/cli.js send \
+  --to "recipient@example.com" \
+  --subject "Hello" \
+  --body "Email body text"
+
+# Multiple recipients
+node ~/projects/clawdbot-email/dist/cli.js send \
+  --to "a@example.com,b@example.com" \
+  --cc "c@example.com" \
+  --bcc "d@example.com" \
+  --subject "Team Update" \
+  --body "Meeting notes..."
+
+# Body from stdin
+echo "Message body" | node ~/projects/clawdbot-email/dist/cli.js send \
+  --to "user@example.com" \
+  --subject "Piped content" \
+  --stdin
+```
+
+### Reply to message
+```bash
+# Reply to sender
+node ~/projects/clawdbot-email/dist/cli.js reply <uid> --body "Thank you for your email"
+
+# Reply all
+node ~/projects/clawdbot-email/dist/cli.js reply <uid> --body "Response" --all
+```
+
+### Forward message
+```bash
+node ~/projects/clawdbot-email/dist/cli.js forward <uid> --to "colleague@example.com"
+node ~/projects/clawdbot-email/dist/cli.js forward <uid> --to "user@example.com" --body "FYI"
+```
+
+### List attachments
+```bash
+node ~/projects/clawdbot-email/dist/cli.js attachments <uid>
+```
+
+### Download attachments
+```bash
+# Download all attachments
+node ~/projects/clawdbot-email/dist/cli.js download <uid>
+
+# Download specific attachment by index
+node ~/projects/clawdbot-email/dist/cli.js download <uid> 0
+
+# Download to specific path
+node ~/projects/clawdbot-email/dist/cli.js download <uid> --output ./downloads/
+```
+
 ## Account Management
 
 ### List accounts
