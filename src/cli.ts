@@ -19,8 +19,8 @@
  *   email settings [--autonomy L0|L1|L2|L3]
  */
 
-import { writeFile, mkdir } from 'fs/promises';
-import { dirname, join } from 'path';
+import * as fs from 'fs/promises';
+import * as path from 'path';
 import { EmailSkill } from './index.js';
 import { AccountStorage } from './storage/accounts.js';
 import { CredentialStorage } from './storage/credentials.js';
