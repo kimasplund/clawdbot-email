@@ -137,7 +137,7 @@ export class ImapProvider extends BaseProvider {
         envelope: true,
         flags: true,
         bodyStructure: true,
-      })) {
+      }, { uid: true })) {
         messages.push(this.mapToMessageHeaders(msg, options.folder));
       }
 
@@ -341,7 +341,7 @@ export class ImapProvider extends BaseProvider {
 
   private async getCredentials(): Promise<{ password: string }> {
     // TODO: Implement keytar integration for secure credential storage
-    const password = process.env[`EMAIL_PASSWORD_${this.config.id.toUpperCase()}`] || '';
+    const password = process.env[`EMAIL_PASSWORD_${this.config.id.toUpperCase().replace(/-/g, '_')}`] || '';
     return { password };
   }
 

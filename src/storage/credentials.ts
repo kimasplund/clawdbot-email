@@ -23,7 +23,7 @@ export class CredentialStorage {
     } else {
       // Fallback: store in environment (not persistent, but works for session)
       console.warn('Keytar not available. Password will only be available for this session.');
-      process.env[`EMAIL_PASSWORD_${accountId.toUpperCase()}`] = password;
+      process.env[`EMAIL_PASSWORD_${accountId.toUpperCase().replace(/-/g, '_')}`] = password;
     }
   }
 
@@ -36,7 +36,7 @@ export class CredentialStorage {
     }
 
     // Fallback: check environment variable
-    return process.env[`EMAIL_PASSWORD_${accountId.toUpperCase()}`] || null;
+    return process.env[`EMAIL_PASSWORD_${accountId.toUpperCase().replace(/-/g, '_')}`] || null;
   }
 
   /**
@@ -48,7 +48,7 @@ export class CredentialStorage {
     }
 
     // Fallback: delete from environment
-    const key = `EMAIL_PASSWORD_${accountId.toUpperCase()}`;
+    const key = `EMAIL_PASSWORD_${accountId.toUpperCase().replace(/-/g, '_')}`;
     if (process.env[key]) {
       delete process.env[key];
       return true;

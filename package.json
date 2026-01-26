@@ -26,6 +26,7 @@
   "author": "Kim Asplund",
   "license": "MIT",
   "dependencies": {
+    "chromadb-default-embed": "^2.14.0",
     "imapflow": "^1.0.164",
     "keytar": "^7.9.0",
     "mailparser": "^3.7.1",
