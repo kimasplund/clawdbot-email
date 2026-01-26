@@ -17,3 +17,40 @@ export {
   type SyncResult,
   type SyncStatus,
 } from './sync.js';
+export {
+  EmailMetrics,
+  type TimeRangeOptions,
+  type VolumeData,
+  type CorrespondentStats,
+  type ResponseTimeStats,
+  type HourlyPattern,
+  type DashboardStats,
+  type ThreadActivity,
+} from './metrics.js';
+export {
+  EmailRelationships,
+  type ContactRanking,
+  type MutualContact,
+  type IntroductionPath,
+  type ThreadParticipant,
+  type ReplyChainNode,
+  type CommunicationCluster,
+  type NetworkStats,
+  type ContactInfo,
+} from './relationships.js';
+export {
+  EmailDatabaseService,
+  type DatabaseConfig,
+  type ProcessOptions,
+  type ProcessResult,
+  type BatchProcessOptions,
+  type BatchResult,
+  type SearchOptions,
+  type ContactProfile,
+  type DashboardOptions,
+  type DashboardData,
+  type ConnectionInfo,
+  type SmartSearchOptions,
+  type SmartSearchResult,
+  type ThreadAnalysis,
+} from './database.js';
